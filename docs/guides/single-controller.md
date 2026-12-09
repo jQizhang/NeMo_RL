@@ -18,10 +18,12 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
+AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2 (with optional `policy.automodel_cfg.cpu_offload: true`), TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+Packing, dynamic batching, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
+
+When `policy.automodel_cfg.cpu_offload: true` is set, AutoModel uses FSDP2 `CPUOffloadPolicy` (requiring at least two training GPUs and a CPU-compatible optimizer) for gradient accumulation, optimizer updates, checkpointing, and non-colocated refit (onload to CUDA for broadcast/send, then offload back to CPU, matching V1).
 
 Expert parallelism uses the existing AutoModel MoE path; SC does not impose EP=1.
 Configure `policy.automodel_cfg.expert_parallel_size` and a compatible dispatcher for the model and allocated training GPUs.

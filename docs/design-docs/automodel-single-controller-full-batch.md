@@ -7,14 +7,14 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](../guides/single-controller.md) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
+Supported scope is text GRPO, full-parameter FSDP2 (including optional `policy.automodel_cfg.cpu_offload: true` with at least two training GPUs), TP=CP=1, fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
+Packing, dynamic batching, HSDP, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint

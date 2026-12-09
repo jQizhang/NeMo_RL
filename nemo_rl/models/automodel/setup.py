@@ -18,8 +18,9 @@ import importlib
 import inspect
 import json
 import os
+from contextlib import contextmanager, nullcontext
 from functools import partial
-from typing import Any, Optional, Union, cast
+from typing import Any, Iterator, Optional, Union, cast
 
 import torch
 from hydra.utils import get_class
@@ -48,6 +49,7 @@ from nemo_automodel.components.distributed.tensor_utils import get_cpu_state_dic
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from safetensors import safe_open
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
+from torch.distributed.tensor import _random as _dtensor_random
 from transformers import (
     AutoConfig,
     AutoProcessor,
@@ -97,6 +99,33 @@ STRING_TO_DTYPE = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
 }
+
+
+@contextmanager
+def _disable_dtensor_rng_distribute_region(device_mesh: Any) -> Iterator[None]:
+    """Keep CPU DTensor random ops from livelocking during weight init.
+
+    PyTorch's ``OffsetBasedRNGTracker._distribute_region`` wraps CPU DTensor
+    random ops in ``fork_rng(devices=[cuda], device_type="cuda")``, which
+    restores the CPU RNG state on exit. Rejection loops like
+    ``nn.init.trunc_normal_`` then resample the exact same out-of-bounds CPU
+    draws forever. Disabling ``distribute_region`` during ``from_pretrained``
+    avoids the livelock; pretrained checkpoint weights overwrite the init
+    immediately afterward.
+    """
+    tracker = _dtensor_random._rng_tracker
+    if tracker is None and _dtensor_random.is_rng_supported_mesh(device_mesh):
+        tracker = _dtensor_random.OffsetBasedRNGTracker(device_mesh)
+        _dtensor_random._rng_tracker = tracker
+    if tracker is None:
+        yield
+        return
+    prev_enabled = tracker.distribute_region_enabled
+    tracker.distribute_region_enabled = False
+    try:
+        yield
+    finally:
+        tracker.distribute_region_enabled = prev_enabled
 
 
 def _has_optimizer_fp32_master(
@@ -967,17 +996,23 @@ def setup_model_and_optimizer(
 
     # Create model via from_pretrained - handles meta device init, parallelization,
     # LoRA, and base weight loading internally
-    model = model_class.from_pretrained(
-        model_name,
-        distributed_setup=distributed_setup,
-        peft_config=peft_config,
-        attn_implementation=attn_impl,
-        torch_dtype=load_dtype,
-        trust_remote_code=True,
-        sdpa_method=sdpa_method,
-        **from_pretrained_kwargs,
-        **automodel_kwargs,
+    init_ctx = (
+        _disable_dtensor_rng_distribute_region(device_mesh)
+        if runtime_config.cpu_offload
+        else nullcontext()
     )
+    with init_ctx:
+        model = model_class.from_pretrained(
+            model_name,
+            distributed_setup=distributed_setup,
+            peft_config=peft_config,
+            attn_implementation=attn_impl,
+            torch_dtype=load_dtype,
+            trust_remote_code=True,
+            sdpa_method=sdpa_method,
+            **from_pretrained_kwargs,
+            **automodel_kwargs,
+        )
 
     pipeline = None
     if pp_enabled:

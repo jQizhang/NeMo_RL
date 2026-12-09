@@ -523,3 +523,46 @@ def test_streaming_real_gate_bias_commits_once_and_abort_restores(
     )
     assert gate._cumulative_expert_load is None
     update.assert_called_once()
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_cpu_offload_lifecycle_keeps_params_and_optimizer_off_cuda(
+    worker: Any, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    worker.cpu_offload = True
+    worker.offload_optimizer_for_logprob = False
+    move_to_cuda = Mock(side_effect=lambda model: model)
+    move_buffer = Mock(side_effect=lambda model, device: model)
+    move_optimizer = Mock()
+    monkeypatch.setattr(worker, "move_to_cuda", move_to_cuda)
+    monkeypatch.setattr(worker, "move_buffer_to_device", move_buffer)
+    monkeypatch.setattr(worker, "move_optimizer_to_device", move_optimizer)
+    monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: Mock(cuda=lambda: None))
+
+    worker.prepare_for_lp_inference(keep_train_buffers=False)
+    worker.prepare_for_training()
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    if streaming:
+        partial_batch(worker)
+        worker.prepare_for_lp_inference(keep_train_buffers=True)
+        worker.prepare_for_training()
+        partial_batch(worker)
+    else:
+        dispatch(worker)
+    assert worker.model.weight.device.type == "cpu"
+    assert worker.model.weight.grad is not None
+    assert worker.model.weight.grad.device.type == "cpu"
+
+    worker.finish_train_step()
+    move_to_cuda.assert_not_called()
+    move_optimizer.assert_not_called()
+    assert move_buffer.call_count == (4 if streaming else 2)
+    assert all(call.args[1] == "cuda" for call in move_buffer.call_args_list)
+    assert worker.model.weight.device.type == "cpu"
+    assert worker.model.weight.grad is None
+    assert all(
+        v.device.type == "cpu"
+        for state in worker.optimizer.state.values()
+        for v in state.values()
+        if isinstance(v, torch.Tensor)
+    )

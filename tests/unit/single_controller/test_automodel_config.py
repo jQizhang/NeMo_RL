@@ -58,6 +58,14 @@ def test_lookahead_supported(
     validate_single_controller_config(MasterConfig(**config))
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_cpu_offload_supported(config: dict[str, Any], streaming: bool) -> None:
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    config["policy"]["automodel_cfg"]["cpu_offload"] = True
+    validate_single_controller_config(MasterConfig(**config))
+
+
 @pytest.mark.parametrize(
     "path,value",
     [
@@ -76,7 +84,6 @@ def test_lookahead_supported(
         ("policy.automodel_cfg.tensor_parallel_size", 2),
         ("policy.automodel_cfg.context_parallel_size", 2),
         ("policy.automodel_cfg.dp_replicate_size", 2),
-        ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
         ("policy.automodel_cfg.lora_cfg.enabled", True),

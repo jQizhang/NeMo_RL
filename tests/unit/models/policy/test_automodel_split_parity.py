@@ -87,6 +87,9 @@ def _make_policy(
     logprob_chunk_size: int | None,
     precision: str = "bfloat16",
     torch_moe: bool = False,
+    cpu_offload: bool = False,
+    weights_path: str | None = None,
+    optimizer_path: str | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -99,6 +102,7 @@ def _make_policy(
         model_name, precision=precision, expert_parallel_size=expert_parallel_size
     )
     automodel_cfg = config["automodel_cfg"]
+    automodel_cfg["cpu_offload"] = cpu_offload
     if expert_parallel_size == 1:
         # Shipped dense recipes omit the key; setup treats that as EP=1.
         del automodel_cfg["expert_parallel_size"]
@@ -136,6 +140,8 @@ def _make_policy(
         cluster=cluster,
         config=config,
         tokenizer=tokenizer,
+        weights_path=weights_path,
+        optimizer_path=optimizer_path,
         init_reference_model=False,
     )
     return policy, cluster
@@ -461,6 +467,151 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
     try:
         _add_logprobs(policy, data)
         results = _run_split(policy, data, partial_dispatch=True)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    assert len(results) == len(_loss_fns()) * NUM_STEPS
+    assert all(math.isfinite(result["loss"]) for result in results)
+    assert all(
+        math.isfinite(result["grad_norm"]) and result["grad_norm"] > 0
+        for result in results
+    )
+
+
+def _param_devices(policy: Policy, *, exclude_non_fsdp_experts: bool = False) -> set[str]:
+    devices: set[str] = set()
+    for weights in ray.get(
+        policy.worker_group.run_all_workers_single_data("return_state_dict")
+    ):
+        for name, tensor in weights.items():
+            if not isinstance(tensor, DTensor):
+                # Under CPUOffloadPolicy, buffers (e.g., rotary inv_freq) are
+                # moved to CUDA by prepare_for_training while sharded DTensor
+                # parameters remain on CPU.
+                continue
+            if exclude_non_fsdp_experts and ".mlp.experts." in name:
+                # When ep_shard == 1 (ep_size == dp_size), Automodel excludes
+                # MoE experts from FSDP2, so they remain CUDA-resident.
+                continue
+            devices.add(tensor.to_local().device.type)
+    return devices
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    "partial_dispatch", [False, True], ids=["full_batch", "streaming"]
+)
+def test_cpu_offload_split_matches_fp32_sync_train_and_checkpoint_roundtrip(
+    tiny_fp32_model_path, tmp_path, partial_dispatch: bool
+) -> None:
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(tiny_fp32_model_path)
+    mode = "streaming" if partial_dispatch else "fullbatch"
+
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cpu-offload-sync-{mode}",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        cpu_offload=True,
+    )
+    data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+    try:
+        _add_logprobs(policy, data)
+        sync_results = _run_sync(policy, data)
+        sync_weights = _local_weights(policy)
+        assert _param_devices(policy) == {"cpu"}
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    weights_path = str(tmp_path / f"ckpt_{mode}" / "policy" / "weights")
+    optimizer_path = str(tmp_path / f"ckpt_{mode}" / "policy" / "optimizer")
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cpu-offload-split-{mode}",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        cpu_offload=True,
+    )
+    try:
+        split_results = _run_split(policy, data, partial_dispatch=partial_dispatch)
+        split_weights = _local_weights(policy)
+        assert _param_devices(policy) == {"cpu"}
+        policy.save_checkpoint(
+            weights_path=weights_path,
+            optimizer_path=optimizer_path,
+            is_final_checkpoint=False,
+        )
+        policy.finalize_async_save()
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    assert all(result["grad_norm"] > 0 for result in sync_results)
+    _assert_step_metrics_match(
+        sync_results, split_results, partial_dispatch=partial_dispatch
+    )
+    for expected, actual in zip(sync_weights, split_weights, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
+
+    # Resume from the CPU-offloaded checkpoint and verify one more SC step runs cleanly.
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cpu-offload-resume-{mode}",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        cpu_offload=True,
+        weights_path=weights_path,
+        optimizer_path=optimizer_path,
+    )
+    try:
+        resumed_weights = _local_weights(policy)
+        for expected, actual in zip(split_weights, resumed_weights, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
+        assert _param_devices(policy) == {"cpu"}
+        resumed_results = _run_split(policy, data, partial_dispatch=partial_dispatch)
+        assert _param_devices(policy) == {"cpu"}
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    assert len(resumed_results) == len(_loss_fns()) * NUM_STEPS
+    assert all(math.isfinite(result["loss"]) for result in resumed_results)
+    assert all(
+        math.isfinite(result["grad_norm"]) and result["grad_norm"] > 0
+        for result in resumed_results
+    )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    "partial_dispatch", [False, True], ids=["full_batch", "streaming"]
+)
+def test_cpu_offload_split_moe_ep2(
+    tiny_moe_model_path, partial_dispatch: bool
+) -> None:
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    mode = "streaming" if partial_dispatch else "fullbatch"
+    policy, cluster = _make_policy(
+        str(tiny_moe_model_path),
+        f"automodel-cpu-offload-moe-ep2-{mode}",
+        expert_parallel_size=2,
+        logprob_chunk_size=None,
+        torch_moe=True,
+        cpu_offload=True,
+    )
+    data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+    try:
+        _add_logprobs(policy, data)
+        results = _run_split(policy, data, partial_dispatch=partial_dispatch)
+        assert _param_devices(policy, exclude_non_fsdp_experts=True) == {"cpu"}
     finally:
         policy.shutdown()
         cluster.shutdown()

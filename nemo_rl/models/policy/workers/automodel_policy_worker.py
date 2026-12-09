@@ -26,10 +26,11 @@ from nemo_automodel.components.distributed.tensor_utils import (
     get_cpu_state_dict,
     to_local_if_dtensor,
 )
-from nemo_automodel.components.moe.layers import Gate
+from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from torch import nn
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
 from nemo_rl.algorithms.logits_sampling_utils import (
@@ -1394,6 +1395,14 @@ class AutomodelPolicyWorkerImpl(
 
                 all_log_probs.append(token_logprobs)
 
+        # FSDP2 does not reshard the root module after forward, leaving root
+        # parameters bound to unsharded CUDA params with .grad=None. Resharding
+        # here re-attaches the sharded parameters (and their accumulated grads
+        # when an SC train step is open) and frees the unsharded CUDA buffers.
+        for module in self.model.modules():
+            if isinstance(module, FSDPModule):
+                module.reshard()
+
         # Concatenate all batches
         return_data = BatchedDataDict[LogprobOutputSpec]()
 
@@ -2072,6 +2081,7 @@ class AutomodelPolicyWorkerImpl(
             self.move_to_cuda(self.model)
         else:
             self.model = self.move_buffer_to_device(self.model, "cuda")
+            self._move_non_fsdp_experts_to_cuda(self.model)
 
         self.model.eval()
 
@@ -2096,6 +2106,7 @@ class AutomodelPolicyWorkerImpl(
             # when cpu offload is enabled, the buffers do not get moved
             # to cuda automatically, so we need to do that manually
             self.model = self.move_buffer_to_device(self.model, "cuda")
+            self._move_non_fsdp_experts_to_cuda(self.model)
 
         self.model.train()
         # Training expects optimizer state on CUDA. Restore unconditionally rather
@@ -2164,6 +2175,15 @@ class AutomodelPolicyWorkerImpl(
             torch.utils.swap_tensors(v, v.to(device))
 
         return model
+
+    def _move_non_fsdp_experts_to_cuda(self, model: nn.Module) -> None:
+        # When ep_shard == 1 (ep_size == dp_size), Automodel's MoE parallelizer
+        # excludes MoE.experts from FSDP2 wrapping. Under CPUOffloadPolicy,
+        # those expert parameters stay on CPU after init or move_to_cpu()
+        # because FSDP2 never all-gathers them onto CUDA before forward.
+        for mod in model.modules():
+            if isinstance(mod, MoE) and not isinstance(mod.experts, FSDPModule):
+                mod.experts.to("cuda")
 
     def move_to_cuda(self, model: torch.nn.Module) -> torch.nn.Module:
         model = self.move_to_device(model, "cuda")

@@ -2200,7 +2200,6 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)
         ),
-        "policy.automodel_cfg.cpu_offload": automodel["cpu_offload"],
         "policy.automodel_cfg.custom_parallel_plan": (
             automodel.get("custom_parallel_plan") is not None
         ),
