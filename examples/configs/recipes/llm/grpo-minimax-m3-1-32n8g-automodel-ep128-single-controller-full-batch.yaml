@@ -58,7 +58,6 @@ policy:
       reshard_after_forward: true
     env_vars:
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
-      NRL_REFIT_NUM_BUFFERS: '1'
     automodel_kwargs:
       backend:
         _target_: nemo_automodel.components.models.common.utils.BackendConfig
@@ -81,7 +80,6 @@ policy:
     vllm_kwargs:
       language_model_only: true
       block_size: 128
-      mm_encoder_tp_mode: data
     vllm_cfg:
       precision: bfloat16
       tensor_parallel_size: 16
