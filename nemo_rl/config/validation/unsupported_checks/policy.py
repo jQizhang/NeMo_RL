@@ -60,6 +60,12 @@ def _check_automodel(
     )
 
     if automodel.get("experimental_hf_export"):
+        if (automodel.get("automodel_kwargs") or {}).get("force_hf") is not False:
+            raise_unsupported_feature(
+                feature=f"{path}.automodel_cfg.experimental_hf_export",
+                condition="the native AutoModel implementation is not explicitly selected",
+                suggestion=f"set {path}.automodel_cfg.automodel_kwargs.force_hf=false for Llama, Qwen2 or Qwen3.",
+            )
         vllm_cfg = generation.get("vllm_cfg") if generation else None
         if (
             entrypoint != EntryPoint.GRPO
@@ -79,7 +85,7 @@ def _check_automodel(
         ):
             raise_unsupported_feature(
                 feature=f"{path}.automodel_cfg.experimental_hf_export",
-                condition="outside full-weight BF16 GRPO with vLLM IPC or packed broadcast",
+                condition="the run is outside full-weight BF16 GRPO with vLLM IPC or packed broadcast",
                 suggestion="disable experimental_hf_export or use vLLM with refit_transport=null, no PP, LoRA, draft or quantization.",
             )
 

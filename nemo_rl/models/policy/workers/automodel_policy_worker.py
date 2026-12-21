@@ -146,14 +146,24 @@ class _ModelOwnedRefitSpec:
 
 def _refit_state_items(
     state_dict: Mapping[str, torch.Tensor],
+    modules: Iterable[nn.Module],
 ) -> Iterator[tuple[str, torch.Tensor, torch.distributed.ProcessGroup | None]]:
     """Read ownership before detaching entries from state_dict(keep_vars=True)."""
+    # Engram now scales gradients in backward. Match live weights by identity
+    # so shared aliases survive checkpoint wrapping and parameter replacement.
+    owned = {
+        id(weight)
+        for module in modules
+        if isinstance(weight := getattr(module, "owner_sharded_weight", None), DTensor)
+    }
     for name, value in state_dict.items():
         # Module extra state (e.g. Transformer Engine metadata) is not an HF weight.
         if name.rpartition(".")[2] == "_extra_state" or _is_lora_adapter_tensor(name):
             continue
-        # AutoModel exposes ownership only through this optional parameter marker.
-        if getattr(value, _MODEL_OWNED_GRAD_DIVISOR_ATTR, None) is None:
+        if (
+            id(value) not in owned
+            and getattr(value, _MODEL_OWNED_GRAD_DIVISOR_ATTR, None) is None
+        ):
             owner_group = None
         elif not isinstance(value, DTensor):
             raise TypeError(f"Model-owned parameter {name!r} must be a DTensor")
@@ -410,7 +420,9 @@ def _module_params_generator(
     }
     state_dict = model.state_dict(keep_vars=True)
     _assert_lora_modules_reachable(module_map, state_dict)
-    for name, tensor, owner_group in _refit_state_items(state_dict):
+    for name, tensor, owner_group in _refit_state_items(
+        state_dict, module_map.values()
+    ):
         if owner_group is not None:
             local_by_name, ordered_specs = _gather_model_owned_views(
                 model,
@@ -605,7 +617,7 @@ def _maybe_adapt_tensor_to_hf(
     adapter = getattr(model_part, "state_dict_adapter", None)
     if adapter:
         adapter_kwargs = {
-            "exclude_key_regex": r".*_extra_state.*",
+            "exclude_key_regex": r"^(?:.*\.)?_extra_state\Z",
             "quantization": quantization,
         }
         if v4_compatible:
@@ -2033,7 +2045,9 @@ class AutomodelPolicyWorkerImpl(
             }
         state_dict_info = {}
         state_dict = self.model.state_dict(keep_vars=True)
-        for name, tensor, owner_group in _refit_state_items(state_dict):
+        for name, tensor, owner_group in _refit_state_items(
+            state_dict, self.model.modules()
+        ):
             if owner_group is not None:
                 _, ordered_specs = _gather_model_owned_views(
                     self.model,
@@ -2063,7 +2077,9 @@ class AutomodelPolicyWorkerImpl(
 
             # The draft is a native HF module: no adapter, no LoRA. DTensor
             # .shape is already the global shape, so no gather is needed here.
-            for name, tensor in self.draft_model.state_dict().items():
+            for name, tensor, _ in _refit_state_items(
+                self.draft_model.state_dict(), self.draft_model.modules()
+            ):
                 fqn = draft_refit_export_name(name)
                 dtype = _refit_tensor_dtype(fqn, tensor, self.dtype)
                 state_dict_info[f"draft.{fqn}"] = (tensor.shape, dtype)

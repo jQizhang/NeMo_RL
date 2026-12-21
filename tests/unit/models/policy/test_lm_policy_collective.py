@@ -336,3 +336,29 @@ def test_policy_forwards_packed_collective_options_to_workers():
             },
         )
     ]
+
+
+@pytest.mark.parametrize("mismatch", ["source", "manifest"])
+def test_hf_export_rejects_rank_order_mismatch(monkeypatch, mismatch):
+    calls = []
+
+    class WorkerGroup:
+        def run_all_workers_single_data(self, method_name):
+            calls.append(method_name)
+            if method_name == "preflight_hf_export":
+                return [("a", "b"), ("b", "a") if mismatch == "source" else ("a", "b")]
+            return [{"a": 1, "b": 1}, {"b": 1, "a": 1}]
+
+    monkeypatch.setattr(
+        "nemo_rl.models.policy.lm_policy.ray.get", lambda values: values
+    )
+    policy = Policy.__new__(Policy)
+    policy.cfg = {"automodel_cfg": {"experimental_hf_export": True}}
+    policy.worker_group = WorkerGroup()
+    with pytest.raises(ValueError, match=f"{mismatch} mismatch"):
+        policy.prepare_refit_info()
+    assert calls == (
+        ["preflight_hf_export"]
+        if mismatch == "source"
+        else ["preflight_hf_export", "prepare_refit_info"]
+    )

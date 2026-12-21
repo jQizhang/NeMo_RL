@@ -9110,20 +9110,24 @@ def test_uses_fused_linear_logprobs(megatron_cfg, expected):
 
 
 @pytest.mark.parametrize(
-    "generation",
+    ("kwargs", "generation", "error"),
     [
-        {"backend": "sglang"},
-        {"refit_transport": "nccl_reshard"},
-        {"vllm_cfg": {"precision": "fp8"}},
+        ({}, {}, "force_hf=false"),
+        ({"force_hf": True}, {}, "force_hf=false"),
+        ({"force_hf": False}, {}, None),
+        ({"force_hf": False}, {"backend": "sglang"}, "full-weight BF16"),
+        ({"force_hf": False}, {"refit_transport": "nccl_reshard"}, "full-weight BF16"),
+        ({"force_hf": False}, {"vllm_cfg": {"precision": "fp8"}}, "full-weight BF16"),
     ],
 )
-def test_experimental_hf_export_rejects_incompatible_receivers(generation) -> None:
+def test_experimental_hf_export_config(kwargs, generation, error) -> None:
     config = MasterConfig.model_construct(
         policy={
             "precision": "bfloat16",
             "automodel_cfg": {
                 "enabled": True,
                 "experimental_hf_export": True,
+                "automodel_kwargs": kwargs,
                 "context_parallel_size": 1,
             },
             "generation": {
@@ -9133,8 +9137,11 @@ def test_experimental_hf_export_rejects_incompatible_receivers(generation) -> No
             },
         }
     )
-    with pytest.raises(ValueError, match="experimental_hf_export"):
+    if error is None:
         check_policy(config, entrypoint=EntryPoint.GRPO)
+    else:
+        with pytest.raises(ValueError, match=error):
+            check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_fused_linear_logprobs_config_accepts_supported_settings():

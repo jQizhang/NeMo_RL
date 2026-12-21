@@ -15,6 +15,7 @@
 import contextlib
 import os
 import pprint
+import re
 import tempfile
 import weakref
 from collections.abc import Iterable, Iterator
@@ -698,7 +699,7 @@ class TestMaybeAdaptTensorToHF:
         adapter_mock.convert_single_tensor_to_hf.assert_called_once_with(
             fqn,
             tensor,
-            exclude_key_regex=r".*_extra_state.*",
+            exclude_key_regex=r"^(?:.*\.)?_extra_state\Z",
             quantization=False,
         )
         assert len(result) == 2, "Should return multiple adapted tensors"
@@ -725,7 +726,7 @@ class TestMaybeAdaptTensorToHF:
         adapter_mock.convert_single_tensor_to_hf.assert_called_once_with(
             fqn,
             tensor,
-            exclude_key_regex=r".*_extra_state.*",
+            exclude_key_regex=r"^(?:.*\.)?_extra_state\Z",
             quantization=True,
         )
         assert len(result) == 1
@@ -747,9 +748,11 @@ class TestMaybeAdaptTensorToHF:
         # Assert
         adapter_mock.convert_single_tensor_to_hf.assert_called_once()
         call_kwargs = adapter_mock.convert_single_tensor_to_hf.call_args[1]
-        assert call_kwargs["exclude_key_regex"] == r".*_extra_state.*", (
-            "Should exclude extra_state tensors"
-        )
+        pattern = call_kwargs["exclude_key_regex"]
+        assert re.match(pattern, "_extra_state")
+        assert re.match(pattern, "layer._extra_state")
+        assert not re.match(pattern, "layer.keep_extra_state")
+        assert not re.match(pattern, "layer._extra_state.weight")
 
 
 @pytest.mark.automodel
@@ -765,14 +768,21 @@ class TestAutomodelParamsGenerator:
         worker = object.__new__(AutomodelPolicyWorkerImpl)
         worker.model = nn.Sequential(LinearWithExtraState(2, 2, bias=False))
         worker.model.register_buffer("keep_extra_state", torch.ones(1))
-        worker.draft_model = None
+        worker.draft_model = LinearWithExtraState(2, 2, bias=False)
+        worker.draft_model.register_buffer("keep_extra_state", torch.ones(1))
         worker.dtype = torch.bfloat16
         worker._weight_exporter = None
         worker.lora_enabled = False
 
         metadata = worker.prepare_refit_info()
         payload = dict(worker._refit_params_generator())
-        assert payload.keys() == {"0.weight", "keep_extra_state"}
+        assert list(payload) == list(metadata)
+        assert payload.keys() == {
+            "0.weight",
+            "keep_extra_state",
+            "draft.weight",
+            "draft.keep_extra_state",
+        }
         assert metadata == {k: (v.shape, v.dtype) for k, v in payload.items()}
 
     def test_streaming_refit_uses_live_weights_and_ordered_manifest(self) -> None:
@@ -1104,13 +1114,15 @@ class TestAutomodelLoraParamsGenerator:
                 experts.lora_gate_and_up_B = nn.Parameter(torch.randn(2, 2, 6))
                 experts.lora_down_A = nn.Parameter(torch.randn(2, 6, 2))
                 experts.lora_down_B = nn.Parameter(torch.randn(2, 2, 4))
+                moe_config = SimpleNamespace(
+                    n_routed_experts=2,
+                    moe_inter_dim=6,
+                    expert_activation="relu2",
+                    for_layer=lambda _: moe_config,
+                )
                 self.state_dict_adapter = NemotronV3StateDictAdapter(
                     config=MagicMock(),
-                    moe_config=SimpleNamespace(
-                        n_routed_experts=2,
-                        moe_inter_dim=6,
-                        expert_activation="relu2",
-                    ),
+                    moe_config=moe_config,
                     backend=MagicMock(),
                 )
 

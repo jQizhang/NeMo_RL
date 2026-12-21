@@ -23,6 +23,9 @@ from torch.distributed.tensor import DTensor
 
 
 _WeightSpec = tuple[torch.Size, torch.dtype]
+_SourceSpec = tuple[
+    str, torch.Size, torch.dtype, str, tuple[tuple[int, ...], tuple] | None
+]
 
 
 def check_worker_agreement(results: Sequence[tuple], *, phase: str) -> None:
@@ -42,14 +45,17 @@ class HFRefit:
     def __init__(self) -> None:
         self._expected: tuple[tuple[str, _WeightSpec], ...] | None = None
 
-    def preflight(self, model: nn.Module, dtype: torch.dtype) -> tuple:
+    @staticmethod
+    def preflight(model: nn.Module, dtype: torch.dtype) -> tuple[_SourceSpec, ...]:
         # Only the experimental path requires the new AutoModel dependency.
-        from nemo_automodel.components.checkpoint.hf_export import _prepare_hf_weights
+        from nemo_automodel.components.checkpoint.hf_export import (
+            inspect_hf_export_sources,
+        )
 
         if dtype != torch.bfloat16:
             raise ValueError("Experimental HF refit requires bfloat16")
-        _, sources = _prepare_hf_weights(model, dtype)
-        if model.ModelCapabilities.hf_export_layout != "identity":
+        layout, sources = inspect_hf_export_sources(model, dtype=dtype)
+        if layout != "identity":
             raise ValueError(
                 "Experimental vLLM refit currently supports native dense models only"
             )
@@ -68,7 +74,6 @@ class HFRefit:
 
     @staticmethod
     def _weights(model: nn.Module, dtype: torch.dtype) -> Iterator[tuple[str, Tensor]]:
-        # Older AutoModel installs remain usable with the feature disabled.
         from nemo_automodel.components.checkpoint.hf_export import export_hf_weights
 
         return export_hf_weights(model, dtype=dtype)
