@@ -9109,6 +9109,34 @@ def test_uses_fused_linear_logprobs(megatron_cfg, expected):
     assert uses_fused_linear_logprobs(policy) is expected
 
 
+@pytest.mark.parametrize(
+    "generation",
+    [
+        {"backend": "sglang"},
+        {"refit_transport": "nccl_reshard"},
+        {"vllm_cfg": {"precision": "fp8"}},
+    ],
+)
+def test_experimental_hf_export_rejects_incompatible_receivers(generation) -> None:
+    config = MasterConfig.model_construct(
+        policy={
+            "precision": "bfloat16",
+            "automodel_cfg": {
+                "enabled": True,
+                "experimental_hf_export": True,
+                "context_parallel_size": 1,
+            },
+            "generation": {
+                "backend": "vllm",
+                "vllm_cfg": {"precision": "bfloat16"},
+                **generation,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="experimental_hf_export"):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_fused_linear_logprobs_config_accepts_supported_settings():
     config = MasterConfig.model_construct(policy=_fused_linear_logprobs_policy())
     check_policy(config, entrypoint=EntryPoint.GRPO)

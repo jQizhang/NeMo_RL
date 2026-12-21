@@ -59,6 +59,30 @@ def _check_automodel(
         hf_config_overrides.get("rope_scaling") if hf_config_overrides else None
     )
 
+    if automodel.get("experimental_hf_export"):
+        vllm_cfg = generation.get("vllm_cfg") if generation else None
+        if (
+            entrypoint != EntryPoint.GRPO
+            or path != "policy"
+            or pp_enabled
+            or lora_enabled
+            or (draft is not None and draft.enabled)
+            or policy.get("quant_cfg") is not None
+            or policy["precision"] != "bfloat16"
+            or generation is None
+            or generation["backend"] != "vllm"
+            or generation.get("refit_transport") is not None
+            or generation.get("real_quant")
+            or not vllm_cfg
+            or vllm_cfg.get("precision") != "bfloat16"
+            or vllm_cfg.get("refit_prequantize")
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.automodel_cfg.experimental_hf_export",
+                condition="outside full-weight BF16 GRPO with vLLM IPC or packed broadcast",
+                suggestion="disable experimental_hf_export or use vLLM with refit_transport=null, no PP, LoRA, draft or quantization.",
+            )
+
     # only the Megatron critic implements setup_data_plane via TQWorkerMixin
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "value":
         raise_unsupported_feature(
@@ -328,6 +352,16 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         megatron_enabled = is_megatron_enabled(megatron)
         automodel_enabled = is_automodel_enabled(automodel)
+        if (
+            not automodel_enabled
+            and automodel
+            and automodel.get("experimental_hf_export")
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.automodel_cfg.experimental_hf_export",
+                condition="using a different training backend",
+                suggestion="enable AutoModel or disable experimental_hf_export.",
+            )
         if megatron_enabled == automodel_enabled:
             raise ValueError(
                 f"Exactly one of {path}.megatron_cfg.enabled or "

@@ -39,6 +39,7 @@ from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.worker_groups import RayWorkerBuilder, RayWorkerGroup
+from nemo_rl.models.automodel.hf_export import check_worker_agreement
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationInterface,
@@ -1092,9 +1093,18 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         Returns:
             dict: A dictionary containing the info for refit.
         """
+        streaming = (self.cfg.get("automodel_cfg") or {}).get("experimental_hf_export")
+        if streaming:
+            sources = self.worker_group.run_all_workers_single_data(
+                "preflight_hf_export"
+            )
+            check_worker_agreement(ray.get(sources), phase="source")
         futures = self.worker_group.run_all_workers_single_data("prepare_refit_info")
         results = ray.get(futures)
-        # Only get the first worker's info since all workers will have the same result
+        if streaming:
+            check_worker_agreement(
+                [tuple(info.items()) for info in results], phase="manifest"
+            )
         return results[0]
 
     def get_real_quantization_config(self) -> dict[str, Any]:

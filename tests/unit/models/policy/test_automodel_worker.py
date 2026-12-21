@@ -32,6 +32,7 @@ from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
+from nemo_rl.models.automodel.hf_export import HFRefit, check_worker_agreement
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.policy import AutomodelKwargs, PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
@@ -773,6 +774,52 @@ class TestAutomodelParamsGenerator:
         payload = dict(worker._refit_params_generator())
         assert payload.keys() == {"0.weight", "keep_extra_state"}
         assert metadata == {k: (v.shape, v.dtype) for k, v in payload.items()}
+
+    def test_streaming_refit_uses_live_weights_and_ordered_manifest(self) -> None:
+        class Dense(nn.Module):
+            class ModelCapabilities:
+                hf_export_layout = "identity"
+
+            def get_extra_state(self) -> None:
+                return None
+
+        model = Dense()
+        model.register_buffer("keep_extra_state", torch.tensor([12345]))
+        model.register_buffer("a", torch.ones(1))
+        model.register_buffer("b", torch.zeros(1))
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = model
+        worker._hf_refit = HFRefit()
+        worker.dtype = torch.bfloat16
+        worker._weight_exporter = worker.draft_model = None
+        worker.lora_enabled = worker.is_vlm = False
+        assert len(worker.preflight_hf_export()) == 3
+        with pytest.raises(RuntimeError, match="prepare_refit_info"):
+            list(worker._refit_params_generator())
+        info = worker.prepare_refit_info()
+        assert list(info) == ["keep_extra_state", "a", "b"]
+        model.a.add_(2)
+        weights = dict(worker._refit_params_generator())
+        assert weights["a"].item() == 3
+        assert weights["a"].dtype == torch.bfloat16
+        assert weights["keep_extra_state"].item() == 12345
+        ordered = tuple(info.items())
+        with pytest.raises(ValueError, match="worker 1 at 0"):
+            check_worker_agreement([ordered, ordered[::-1]], phase="manifest")
+        model.register_buffer("new", torch.ones(1))
+        with pytest.raises(RuntimeError, match="count mismatch"):
+            list(worker._refit_params_generator())
+        del model.new
+        del model.b
+        with pytest.raises(RuntimeError, match="missing b"):
+            list(worker._refit_params_generator())
+        model.register_buffer("b", torch.ones(1, dtype=torch.int32))
+        with pytest.raises(RuntimeError, match="mismatch at 2"):
+            list(worker._refit_params_generator())
+        del model.a
+        model.register_buffer("a", torch.ones(1))
+        with pytest.raises(RuntimeError, match="mismatch at 1"):
+            list(worker._refit_params_generator())
 
     def test_simple_model_yields_adapted_tensors(self):
         """Test that generator yields correct (name, tensor) pairs for a simple model."""

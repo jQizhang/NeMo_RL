@@ -141,6 +141,7 @@ policy:
 
   automodel_cfg:
     enabled: false
+    experimental_hf_export: false
     checkpoint:
       model_save_format: "safetensors"
       save_consolidated: "false"
@@ -386,6 +387,7 @@ value:
 
   automodel_cfg:
     enabled: false
+    experimental_hf_export: false
     checkpoint:
       model_save_format: "safetensors"
       save_consolidated: "false"

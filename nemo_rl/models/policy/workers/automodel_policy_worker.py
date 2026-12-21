@@ -58,6 +58,7 @@ from nemo_rl.models.automodel.data import (
     get_microbatch_iterator,
     process_global_batch,
 )
+from nemo_rl.models.automodel.hf_export import HFRefit
 from nemo_rl.models.automodel.pipeline_parallel import (
     ExecutionBatch,
     PipelineWeightExporter,
@@ -622,6 +623,8 @@ class AutomodelPolicyWorkerImpl(
     AbstractPolicyWorker,
     ColocatablePolicyInterface,
 ):
+    _hf_refit: HFRefit | None = None
+
     def __repr__(self) -> str:
         """Customizes the actor's prefix in the Ray logs.
 
@@ -673,6 +676,8 @@ class AutomodelPolicyWorkerImpl(
 
         # Store configuration
         self.cfg = config
+        if config["automodel_cfg"].get("experimental_hf_export"):
+            self._hf_refit = HFRefit()
 
         # Reconstruct tokenizer/processor locally to avoid pickling across
         # incompatible transformers versions (v4 head node → v5 worker).
@@ -2000,8 +2005,23 @@ class AutomodelPolicyWorkerImpl(
         return self.model.config
 
     @torch.no_grad()
+    def preflight_hf_export(self) -> tuple:
+        """Check local sources before any worker enters a DTensor collective."""
+        if (
+            self._hf_refit is None
+            or self._weight_exporter is not None
+            or self.lora_enabled
+            or self.draft_model is not None
+            or self.is_vlm
+        ):
+            raise ValueError("HF refit requires a native dense, full-weight text model")
+        return self._hf_refit.preflight(self.model, self.dtype)
+
+    @torch.no_grad()
     def prepare_refit_info(self) -> Optional[dict[str, Any]]:
         """Prepare state dict metadata for weight refitting and IPC streaming."""
+        if self._hf_refit is not None:
+            return self._hf_refit.prepare(self.model, self.dtype)
         if self._weight_exporter is not None:
             return self._weight_exporter.refit_info()
         if self.lora_enabled and self.lora_refit_mode == "native":
@@ -2067,7 +2087,10 @@ class AutomodelPolicyWorkerImpl(
     def _refit_params_generator(
         self,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """Yield native A/B tensors or the unchanged merged full state."""
+        """Yield refit weights in the negotiated order and precision."""
+        if self._hf_refit is not None:
+            yield from self._hf_refit.weights(self.model, self.dtype)
+            return
         if self.lora_enabled and self.lora_refit_mode == "native":
             yield from automodel_lora_params_generator(self.model, self.dtype)
             return

@@ -182,6 +182,7 @@ class AutomodelKwargs(TypedDict):
 
 class AutomodelConfigDisabled(TypedDict):
     enabled: Literal[False]
+    experimental_hf_export: NotRequired[bool]
 
 
 class MoEParallelizerOptions(TypedDict):
@@ -211,6 +212,7 @@ class AutomodelPipelineConfig(BaseModel, extra="forbid"):
 
 class AutomodelConfig(TypedDict):
     enabled: Literal[True]
+    experimental_hf_export: NotRequired[bool]
     env_vars: NotRequired[dict[str, str] | None]
     # Distributed parallelism sizes
     # data_parallel_size is derived from world_size / (pp * tp * cp)

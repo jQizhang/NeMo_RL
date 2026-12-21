@@ -51,6 +51,7 @@ policy: &POLICY_BASE
 
     automodel_cfg: &AUTOMODEL_BASE
         enabled: true
+        experimental_hf_export: false
         checkpoint:
             model_save_format: "safetensors"
             # Canonical Automodel modes: "false", "final", or "every".

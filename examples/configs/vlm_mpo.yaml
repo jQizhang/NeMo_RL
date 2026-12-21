@@ -48,6 +48,7 @@ policy:
   offload_policy_before_refit: false
   offload_optimizer_for_refit: true
   automodel_cfg:
+    experimental_hf_export: false
     env_vars:
       PYTORCH_CUDA_ALLOC_CONF: ""
     enabled: false
